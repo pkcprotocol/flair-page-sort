@@ -15,7 +15,7 @@ One file, listed once per page the community wants. Each entry says what to matc
 
 ## Requirements
 
-- pkc-js `>=0.0.143` (configurable page sorts, `settings.pages`, tombstone replies passed to `score`, and the `sortName` field on a `settings.pages` entry, pkc-js#483, which is what lets one file be listed under several keys).
+- pkc-js `>=0.0.165` (configurable page sorts, `settings.pages`, tombstone replies passed to `score`, the `sortName` field on a `settings.pages` entry, pkc-js#483, which is what lets one file be listed under several keys, and the required `log` passed to the factory, pkc-js#626, which the data file failures are logged through).
 - Node `>=22` on the machine running the community. The file is imported by the community process.
 
 ## Install and configure on your community
