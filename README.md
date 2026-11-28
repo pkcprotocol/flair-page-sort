@@ -114,6 +114,8 @@ Optional. Without it the filter works as described and the orders use what the e
 
 Keyed by the comment's CID. Every field is optional: `score` (a number for `best`), `createdUtc` (unix seconds, used by `new` and as the tie-break), `flairedAt` (unix seconds, when the flair was set, for `flaired` and the `hot` tie-break). The file is read when the entry is loaded and re-read in the background every 60 seconds, never inside `score`; write it atomically (temp file and rename). A missing or broken file leaves the last good content.
 
+A file that cannot be used is logged at `error` through the log pkc-js gives the page sort (`page-sort:<name>`, tagged with the community's `publicKey`, so `pkc.getLogs({ tags: { publicKey } })` returns it): a missing or unreadable file, invalid JSON, or JSON that is not an object keyed by CID. The line holds the error as Node reports it, path included. The first read logs through the entry being loaded, and every later load of an entry naming a broken file logs it again. The background re-read logs once when the file breaks, again only if the error changes, and once when it is good again (`sortDataPath refresh succeeded again`). Entries naming the same path share one cache, so a re-read reports through the most recently loaded of them.
+
 ### Validation
 
 The entry is validated when the community is created, on every edit (rejecting the whole write) and on start. This package rejects:
@@ -164,7 +166,7 @@ community.pageSorts = {
 | `hasFlair`, `flairTexts`, `splitFlairs`, `isPresent` | The matching and the "reply present on the community" test the `hot` order uses |
 | `FLAIRS_OPTION`, `ORDER_OPTION`, `LAYOUT_OPTION`, `SORT_DATA_PATH_OPTION`, `NATIVE_WEIGHT_OPTION` | The option names |
 | `ORDERS`, `LAYOUTS`, `DEFAULT_SORT_NAME`, `DEFAULT_ORDER`, `DEFAULT_LAYOUT` | The lists and defaults |
-| `sortData(path)`, `resetSortData()` | The data file cache (tests) |
+| `sortData(path, log)`, `resetSortData()` | The data file cache (tests) |
 | types | `SortDataEntry`, `FlairCommentLike`, and pkc-js's page sort types re-exported |
 
 ## Development

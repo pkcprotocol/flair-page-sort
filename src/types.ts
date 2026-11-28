@@ -12,6 +12,9 @@ import type {
 
 export type { CommunityPageSortSetting, PageSortFile, PageSortFileFactory, PageSortFileFactoryArgs, PageSortReplyEntry, PageSortScoreArgs };
 
+/** The logger pkc-js passes the factory: a child of the community's, under `page-sort:<name>`, tagged with its `publicKey`. */
+export type PageSortLog = PageSortFileFactoryArgs["log"];
+
 /** One `settings.pages.<scope>[i]` entry as pkc-js hands it to the factory. */
 export type PageSortSettingsEntry = CommunityPageSortSetting;
 
