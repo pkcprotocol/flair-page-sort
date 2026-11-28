@@ -14,12 +14,16 @@ interface Cache {
   map: SortDataMap;
   /** The `log` of the latest factory call for this path: the background refresh reports through it. */
   log: PageSortLog;
+  /** Whether any read has succeeded: a failure after one keeps that data, a failure before one leaves no data. */
+  loaded: boolean;
   /** The last read's failure, cleared by the next read that succeeds. */
   error: unknown;
   timer: ReturnType<typeof setInterval> | undefined;
 }
 
 const caches = new Map<string, Cache>();
+
+const READ_FAILED = `${SORT_DATA_PATH_OPTION} could not be read, the flaired and best orders fall back to timestamps and votes:`;
 
 const parse = (text: string): SortDataMap => {
   const data: unknown = JSON.parse(text);
@@ -34,6 +38,7 @@ const refresh = (cache: Cache, text: string | undefined, error: unknown): void =
   if (text !== undefined) {
     try {
       cache.map = parse(text);
+      cache.loaded = true;
     } catch (parseError) {
       error = parseError;
     }
@@ -59,20 +64,22 @@ const refresh = (cache: Cache, text: string | undefined, error: unknown): void =
  * factory call that finds the file broken reports it through its own `log`.
  */
 export function sortData(path: string | undefined, log: PageSortLog): Cache {
-  if (!path) return { map: new Map(), log, error: undefined, timer: undefined };
+  if (!path) return { map: new Map(), log, loaded: false, error: undefined, timer: undefined };
   const cached = caches.get(path);
   if (cached) {
     cached.log = log;
-    if (cached.error !== undefined) log.error(`${SORT_DATA_PATH_OPTION} could not be read, the flaired and best orders fall back to timestamps and votes:`, cached.error);
+    if (cached.error !== undefined)
+      log.error(cached.loaded ? `${SORT_DATA_PATH_OPTION} refresh is failing, the last good data is in use:` : READ_FAILED, cached.error);
     return cached;
   }
-  const cache: Cache = { map: new Map(), log, error: undefined, timer: undefined };
+  const cache: Cache = { map: new Map(), log, loaded: false, error: undefined, timer: undefined };
   try {
     cache.map = parse(readFileSync(path, "utf8"));
+    cache.loaded = true;
   } catch (error) {
     // stays empty until the file appears
     cache.error = error;
-    log.error(`${SORT_DATA_PATH_OPTION} could not be read, the flaired and best orders fall back to timestamps and votes:`, error);
+    log.error(READ_FAILED, error);
   }
   cache.timer = setInterval(() => {
     fs.readFile(path, "utf8").then(

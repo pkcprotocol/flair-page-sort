@@ -82,11 +82,14 @@ export const buildSettings = (options: Record<string, string>, extra: Partial<Pa
  * The `log` pkc-js hands the factory: a child of a community's logger under `page-sort:<name>`, tagged with its
  * `publicKey`. `lines()` reads back what was written to it, as `pkc.getLogs({ tags: { publicKey } })` would.
  */
+const PAGE_SORT_NAMESPACE = "pkc-js:community:page-sort:@pkcprotocol/flair-page-sort";
+
 export const communityLog = (publicKey = COMMUNITY_PUBLIC_KEY) => {
   // The buffer only keeps lines of enabled namespaces, as a node run with DEBUG=pkc-js:* would
-  if (!Logger.enabled("pkc-js:test")) Logger.enable("pkc-js:*");
+  if (!Logger.enabled(PAGE_SORT_NAMESPACE)) Logger.enable("pkc-js:*");
   const root = createLogger({ namespace: "pkc-js" });
   const log = root.child({ namespace: "community", tags: { publicKey } }).child({ namespace: "page-sort:@pkcprotocol/flair-page-sort" });
+  if (log.namespace !== PAGE_SORT_NAMESPACE) throw new Error(`fixture namespace drifted: ${log.namespace}`);
   const lines = () => root.getLogs({ tags: { publicKey } }).entries.map(({ level, msg }) => ({ level, msg }));
   return { log, lines };
 };

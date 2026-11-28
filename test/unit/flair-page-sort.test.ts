@@ -253,4 +253,18 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     expect(flairedAt()).toBe(NOW - 60);
     expect(first.lines()).toEqual([]);
   });
+
+  it("tells a later factory call that a failing refresh is serving the last good data, not falling back", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const path = dataFile({ QmPost: { flairedAt: NOW - 3600 } });
+    const first = communityLog("firstPublicKey");
+    sortOf({ sortDataPath: path }, first.log);
+    writeFileSync(path, "{ half written");
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    await vi.waitFor(() => expect(first.lines()).toHaveLength(1));
+
+    const later = communityLog("laterPublicKey");
+    sortOf({ sortDataPath: path }, later.log);
+    expect(later.lines()).toEqual([{ level: "error", msg: expect.stringMatching(/^sortDataPath refresh is failing, the last good data is in use:/) }]);
+  });
 });
