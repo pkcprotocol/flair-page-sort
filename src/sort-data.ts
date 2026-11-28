@@ -35,6 +35,8 @@ const sameError = (a: unknown, b: unknown): boolean =>
   a instanceof Error && b instanceof Error ? a.name === b.name && a.message === b.message : a === b;
 
 const refresh = (cache: Cache, text: string | undefined, error: unknown): void => {
+  // Read before parse sets it, so a success can tell a recovery from a first load
+  const wasLoaded = cache.loaded;
   if (text !== undefined) {
     try {
       cache.map = parse(text);
@@ -44,12 +46,18 @@ const refresh = (cache: Cache, text: string | undefined, error: unknown): void =
     }
   }
   if (error === undefined) {
-    if (cache.error !== undefined) cache.log(`${SORT_DATA_PATH_OPTION} refresh succeeded again`);
+    if (cache.error !== undefined)
+      cache.log(wasLoaded ? `${SORT_DATA_PATH_OPTION} refresh succeeded again` : `${SORT_DATA_PATH_OPTION} refresh read the file, its data is in use now`);
     cache.error = undefined;
     return;
   }
   if (cache.error === undefined || !sameError(cache.error, error))
-    cache.log.error(`${SORT_DATA_PATH_OPTION} refresh failed, keeping the last good data:`, error);
+    cache.log.error(
+      wasLoaded
+        ? `${SORT_DATA_PATH_OPTION} refresh failed, keeping the last good data:`
+        : `${SORT_DATA_PATH_OPTION} refresh failed, the flaired and best orders fall back to timestamps and votes:`,
+      error
+    );
   cache.error = error;
 };
 

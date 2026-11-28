@@ -1,5 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { validatePageSortFileFactory } from "@pkcprotocol/pkc-js/page-sorts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,9 +21,16 @@ const MODS = "Removed by mods";
 const ADMINS = "Removed by admins";
 const FLAIRS = `${MODS},${ADMINS}`;
 
+// Temp files go under the repository's .tmp/ (AGENTS.md), each test in its own directory
+const TMP = join(import.meta.dirname, "..", "..", ".tmp");
+const tempDir = (): string => {
+  mkdirSync(TMP, { recursive: true });
+  return mkdtempSync(join(TMP, "flair-sort-data-"));
+};
+
 // Each test gets its own file: the package caches one map per path
 const dataFile = (data: Record<string, SortDataEntry>): string => {
-  const file = join(mkdtempSync(join(tmpdir(), "flair-sort-data-")), "data.json");
+  const file = join(tempDir(), "data.json");
   writeFileSync(file, JSON.stringify(data));
   return file;
 };
@@ -178,11 +184,11 @@ describe("data file failures, reported through the log pkc-js passes", () => {
   const READ_FAILED = /^sortDataPath could not be read, the flaired and best orders fall back to timestamps and votes:/;
   const REFRESH_FAILED = /^sortDataPath refresh failed, keeping the last good data:/;
   const raw = (text: string): string => {
-    const file = join(mkdtempSync(join(tmpdir(), "flair-sort-data-")), "data.json");
+    const file = join(tempDir(), "data.json");
     writeFileSync(file, text);
     return file;
   };
-  const missing = (): string => join(mkdtempSync(join(tmpdir(), "flair-sort-data-")), "missing.json");
+  const missing = (): string => join(tempDir(), "missing.json");
 
   afterEach(() => void vi.useRealTimers());
 
@@ -252,6 +258,24 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     expect(latest.lines()[2]).toEqual({ level: "log", msg: "sortDataPath refresh succeeded again" });
     expect(flairedAt()).toBe(NOW - 60);
     expect(first.lines()).toEqual([]);
+  });
+
+  it("a refresh before any good read says the orders fall back, and its first success is not called a recovery", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const path = missing();
+    const { log, lines } = communityLog();
+    sortOf({ sortDataPath: path }, log);
+    expect(lines()).toHaveLength(1);
+
+    writeFileSync(path, "{ half written");
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    await vi.waitFor(() => expect(lines()).toHaveLength(2));
+    expect(lines()[1]).toMatchObject({ level: "error", msg: expect.stringMatching(/^sortDataPath refresh failed, the flaired and best orders fall back to timestamps and votes:/) });
+
+    writeFileSync(path, JSON.stringify({ QmPost: { flairedAt: NOW - 60 } }));
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    await vi.waitFor(() => expect(lines()).toHaveLength(3));
+    expect(lines()[2]).toEqual({ level: "log", msg: "sortDataPath refresh read the file, its data is in use now" });
   });
 
   it("tells a later factory call that a failing refresh is serving the last good data, not falling back", async () => {
