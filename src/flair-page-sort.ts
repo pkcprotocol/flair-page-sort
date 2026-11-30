@@ -138,9 +138,9 @@ export function flairScore(data: SortDataMap, { comment, commentUpdate, options,
  * caches the result. List it under `posts` or `replies`, once per page wanted; an entry listed next to another sets
  * its own `sortName`, which pkc-js resolves ahead of the default returned here.
  */
-export const flairPageSort: PageSortFileFactory = ({ pageSortSettings }: PageSortFileFactoryArgs): PageSortFile => {
+export const flairPageSort: PageSortFileFactory = ({ pageSortSettings, log }: PageSortFileFactoryArgs): PageSortFile => {
   const options = pageSortSettings.options;
-  const data = sortData(options?.[SORT_DATA_PATH_OPTION]);
+  const data = sortData(options?.[SORT_DATA_PATH_OPTION], log);
   const layout = layoutOf(options);
   const order = orderOf(options);
   return {

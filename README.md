@@ -15,7 +15,7 @@ One file, listed once per page the community wants. Each entry says what to matc
 
 ## Requirements
 
-- pkc-js `>=0.0.143` (configurable page sorts, `settings.pages`, tombstone replies passed to `score`, and the `sortName` field on a `settings.pages` entry, pkc-js#483, which is what lets one file be listed under several keys).
+- pkc-js `>=0.0.165` (configurable page sorts, `settings.pages`, tombstone replies passed to `score`, the `sortName` field on a `settings.pages` entry, pkc-js#483, which is what lets one file be listed under several keys, and the required `log` passed to the factory, pkc-js#626, which the data file failures are logged through).
 - Node `>=22` on the machine running the community. The file is imported by the community process.
 
 ## Install and configure on your community
@@ -114,6 +114,8 @@ Optional. Without it the filter works as described and the orders use what the e
 
 Keyed by the comment's CID. Every field is optional: `score` (a number for `best`), `createdUtc` (unix seconds, used by `new` and as the tie-break), `flairedAt` (unix seconds, when the flair was set, for `flaired` and the `hot` tie-break). The file is read when the entry is loaded and re-read in the background every 60 seconds, never inside `score`; write it atomically (temp file and rename). A missing or broken file leaves the last good content.
 
+A file that cannot be used is logged at `error` through the log pkc-js gives the page sort (`page-sort:<name>`, tagged with the community's `publicKey`, so `pkc.getLogs({ tags: { publicKey } })` returns it): a missing or unreadable file, invalid JSON, or JSON that is not an object keyed by CID. The line holds the error as Node reports it: a file error (`ENOENT`, `EACCES`) names the path, a JSON error does not. The first read logs through the entry being loaded, and every later load of an entry naming a broken file logs it again: that the orders fall back to timestamps and votes when the file has never been read, or that the last good data is in use when it was read before and a re-read is failing. The background re-read logs once when the file breaks, again only if the error changes, and once when it is good again; its lines start with `sortDataPath refresh` and say whether the last good data is kept or, when the file was never read, the orders fall back. Entries naming the same path share one cache, so a re-read reports through the most recently loaded of them.
+
 ### Validation
 
 The entry is validated when the community is created, on every edit (rejecting the whole write) and on start. This package rejects:
@@ -164,7 +166,7 @@ community.pageSorts = {
 | `hasFlair`, `flairTexts`, `splitFlairs`, `isPresent` | The matching and the "reply present on the community" test the `hot` order uses |
 | `FLAIRS_OPTION`, `ORDER_OPTION`, `LAYOUT_OPTION`, `SORT_DATA_PATH_OPTION`, `NATIVE_WEIGHT_OPTION` | The option names |
 | `ORDERS`, `LAYOUTS`, `DEFAULT_SORT_NAME`, `DEFAULT_ORDER`, `DEFAULT_LAYOUT` | The lists and defaults |
-| `sortData(path)`, `resetSortData()` | The data file cache (tests) |
+| `sortData(path, log)`, `resetSortData()` | The data file cache (tests) |
 | types | `SortDataEntry`, `FlairCommentLike`, and pkc-js's page sort types re-exported |
 
 ## Development
@@ -176,7 +178,7 @@ npm run build
 npm test
 ```
 
-Tests are unit tests of the factory and the scorer against pkc-js's own types (`test/unit/fixtures.ts`), with the data file written to a temp directory. Commits follow conventional commits (commitlint runs on `commit-msg`); a push to `master` that passes CI is released and published by `release.yml`.
+Tests are unit tests of the factory and the scorer against pkc-js's own types (`test/unit/fixtures.ts`), with the data file written under the repository's `.tmp/`. Commits follow conventional commits (commitlint runs on `commit-msg`); a push to `master` that passes CI is released and published by `release.yml`.
 
 ## License
 

@@ -35,6 +35,11 @@ Conventions specific to this package:
 - `score` is sync and reads only what the entry carries plus the in-memory map of the optional data file. The file
   is read when the factory runs and refreshed in the background every 60 s, never inside `score`. No database, no
   network.
+- Log only through the `log` pkc-js passes the factory (required since pkc-js 0.0.165), never a module-level logger
+  of this package's own: that `log` is what tags the line with the community, so `pkc.getLogs` can find it.
+  `@pkcprotocol/pkc-logger` is a devDependency for the tests and is never imported from `src/`. The data file cache is
+  shared by path, so the background refresh reports through the latest factory call's `log`; say "refresh" in those
+  lines so they are not mistaken for the read at load.
 - The `hot` order counts replies present on the community (not removed, not author-deleted, not pending or denied
   approval), the tombstone rule of pkc-js's "Which replies count". The tie-break (most recently flaired first) is
   folded into the score as a fraction smaller than one reply; `best` folds "older first" in the same way.
