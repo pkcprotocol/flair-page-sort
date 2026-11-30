@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.0](https://github.com/pkcprotocol/flair-page-sort/compare/v0.0.3...v0.1.0) (2026-11-30)
+
+### ⚠ BREAKING CHANGES
+
+* the peer range of @pkcprotocol/pkc-js starts at 0.0.165, and
+sortData() takes the log as its second argument. Older pkc-js does not pass a
+log to the factory.
+
+### Features
+
+* require pkc-js 0.0.165 and log sortDataPath failures through the passed log ([#8](https://github.com/pkcprotocol/flair-page-sort/issues/8)) ([628d2b6](https://github.com/pkcprotocol/flair-page-sort/commit/628d2b6a47cad37dfe01d61109016f25f3759e9a)), closes [pkcprotocol/pkc-js#626](https://github.com/pkcprotocol/pkc-js/issues/626) [#7](https://github.com/pkcprotocol/flair-page-sort/issues/7)
+
 ## [0.0.3](https://github.com/pkcprotocol/flair-page-sort/compare/v0.0.2...v0.0.3) (2026-11-13)
 
 ### Bug Fixes
