@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readSync, promises as fs } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, promises as fs, type Stats } from "node:fs";
 import type { PageSortLog, SortDataEntry } from "./types.js";
 
 /** The private option naming the data file: a header line, then one `["<cid>", { score, createdUtc, flairedAt }]` per line. */
@@ -23,6 +23,16 @@ interface Position {
   offset: number;
 }
 
+/** Tells a file from an earlier read of it. The inode gives away one renamed into place with the same size and time. */
+interface FileVersion {
+  ino: number;
+  mtimeMs: number;
+  size: number;
+}
+
+const versionOf = ({ ino, mtimeMs, size }: Stats): FileVersion => ({ ino, mtimeMs, size });
+const sameVersion = (a: FileVersion, b: FileVersion): boolean => a.ino === b.ino && a.mtimeMs === b.mtimeMs && a.size === b.size;
+
 interface Cache {
   map: SortDataMap;
   /** The `log` of the latest factory call for this path: the background refresh reports through it. */
@@ -38,7 +48,7 @@ interface FileCache extends Cache {
   map: Map<string, SortDataEntry>;
   position: Position | undefined;
   /** The file as last read, its content good or not. Unset after a failed read, so that one is always retried. */
-  seen: { mtimeMs: number; size: number } | undefined;
+  seen: FileVersion | undefined;
   refreshing: boolean;
 }
 
@@ -65,32 +75,46 @@ const parseLine = (line: string): unknown => {
 const parseHeader = (start: Buffer): Position => {
   const end = start.indexOf(NEWLINE);
   if (end === -1) throw new SortDataFormatError(NO_HEADER);
-  const header = parseLine(start.toString("utf8", 0, end));
+  let header: unknown;
+  try {
+    header = JSON.parse(start.toString("utf8", 0, end));
+  } catch {
+    // no header either
+  }
   const generation = header && typeof header === "object" && "generation" in header ? header.generation : undefined;
   if (typeof generation !== "string" || !generation) throw new SortDataFormatError(NO_HEADER);
   return { generation, offset: end + 1 };
 };
 
-const applyLine = (map: Map<string, SortDataEntry>, line: string): void => {
+/** Takes one entry, or null for a CID to drop. */
+type TakeEntry = (cid: string, entry: SortDataEntry | null) => void;
+
+const intoMap =
+  (map: Map<string, SortDataEntry>): TakeEntry =>
+  (cid, entry) => {
+    if (entry === null) map.delete(cid);
+    else map.set(cid, entry);
+  };
+
+const readLine = (line: string, take: TakeEntry): void => {
   if (!line) return;
   const parsed = parseLine(line);
   const [cid, entry] = Array.isArray(parsed) ? (parsed as unknown[]) : [];
   if (typeof cid !== "string" || typeof entry !== "object" || Array.isArray(entry))
     throw new SortDataFormatError('the data file must hold one ["<cid>", { ... }] (or null for an entry to drop) per line');
-  if (entry === null) map.delete(cid);
-  else map.set(cid, entry as SortDataEntry);
+  take(cid, entry as SortDataEntry | null);
 };
 
 /**
- * Applies the lines of consecutive chunks to `map`, moving `position` past each complete one. A last line without its
+ * Hands on the entries of consecutive chunks, moving `position` past each complete line. A last line without its
  * newline is still being written: it is left for the next read.
  */
-const lineApplier = (map: Map<string, SortDataEntry>, position: Position): ((chunk: Buffer) => void) => {
+const lineReader = (position: Position, take: TakeEntry): ((chunk: Buffer) => void) => {
   let rest: Buffer = Buffer.alloc(0);
   return (chunk) => {
     const bytes = rest.length ? Buffer.concat([rest, chunk]) : chunk;
     const end = bytes.lastIndexOf(NEWLINE) + 1;
-    for (const line of bytes.toString("utf8", 0, end).split("\n")) applyLine(map, line);
+    for (const line of bytes.toString("utf8", 0, end).split("\n")) readLine(line, take);
     position.offset += end;
     rest = Buffer.from(bytes.subarray(end));
   };
@@ -100,20 +124,21 @@ const lineApplier = (map: Map<string, SortDataEntry>, position: Position): ((chu
 const loadSync = (cache: FileCache, path: string): void => {
   const fd = openSync(path, "r");
   try {
-    const { mtimeMs, size } = fstatSync(fd);
+    const version = versionOf(fstatSync(fd));
+    const { size } = version;
     const read = (from: number, length: number): Buffer => {
       const buffer = Buffer.allocUnsafe(length);
       return buffer.subarray(0, readSync(fd, buffer, 0, length, from));
     };
     const start = read(0, MAX_HEADER_BYTES);
-    cache.seen = { mtimeMs, size };
+    cache.seen = version;
     const map = new Map<string, SortDataEntry>();
     const position = parseHeader(start);
-    const apply = lineApplier(map, position);
+    const readChunk = lineReader(position, intoMap(map));
     for (let at = position.offset; at < size; ) {
       const chunk = read(at, Math.min(CHUNK_BYTES, size - at));
       if (!chunk.length) break;
-      apply(chunk);
+      readChunk(chunk);
       at += chunk.length;
     }
     cache.map = map;
@@ -128,30 +153,34 @@ const loadSync = (cache: FileCache, path: string): void => {
  * it when its generation changed. Returns whether the file was read.
  */
 const readChanges = async (cache: FileCache, path: string): Promise<boolean> => {
-  const before = await fs.stat(path);
-  if (cache.seen && cache.seen.mtimeMs === before.mtimeMs && cache.seen.size === before.size) return false;
+  if (cache.seen && sameVersion(cache.seen, versionOf(await fs.stat(path)))) return false;
   const file = await fs.open(path, "r");
   try {
-    const { mtimeMs, size } = await file.stat();
+    const version = versionOf(await file.stat());
+    const { size } = version;
     const read = async (from: number, length: number): Promise<Buffer> => {
       const { buffer, bytesRead } = await file.read(Buffer.allocUnsafe(length), 0, length, from);
       return buffer.subarray(0, bytesRead);
     };
     const start = await read(0, MAX_HEADER_BYTES);
-    cache.seen = { mtimeMs, size };
+    cache.seen = version;
     const header = parseHeader(start);
-    const appended = cache.position?.generation === header.generation && size >= cache.position.offset;
-    // Appended lines go into the map in use. A new generation is built aside and swapped in once it is complete
-    const map = appended ? cache.map : new Map<string, SortDataEntry>();
-    const position = appended && cache.position ? cache.position : header;
-    const apply = lineApplier(map, position);
+    const known = cache.position;
+    const appended = known?.generation === header.generation && size >= known.offset;
+    const position = appended ? { ...known } : header;
+    // Nothing reaches the sorts before the whole read went through: a new generation is built aside and swapped in,
+    // appended entries are held back, so a broken line among them leaves the last good data as it was
+    const map = new Map<string, SortDataEntry>();
+    const changes: Parameters<TakeEntry>[] = [];
+    const readChunk = lineReader(position, appended ? (...change) => void changes.push(change) : intoMap(map));
     for (let at = position.offset; at < size; ) {
       const chunk = await read(at, Math.min(CHUNK_BYTES, size - at));
       if (!chunk.length) break;
-      apply(chunk);
+      readChunk(chunk);
       at += chunk.length;
     }
-    cache.map = map;
+    if (appended) for (const change of changes) intoMap(cache.map)(...change);
+    else cache.map = map;
     cache.position = position;
     return true;
   } finally {

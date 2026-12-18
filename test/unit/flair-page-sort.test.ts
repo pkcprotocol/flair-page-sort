@@ -209,9 +209,10 @@ describe("data file failures, reported through the log pkc-js passes", () => {
   it.each([
     ["a missing file", missing, /ENOENT/],
     ["an empty file", () => raw(""), /must start with a header line/],
-    ["a header that is not JSON", () => raw("{ not json\n"), /not JSON/],
+    ["a header that is not JSON", () => raw("{ not json\n"), /must start with a header line/],
     ["a header without a generation", () => raw('["QmA",{}]\n'), /must start with a header line/],
     ["the JSON object of before 0.2.0", () => raw(JSON.stringify({ QmA: { score: 1 } })), /must start with a header line/],
+    ["that object over several lines", () => raw(JSON.stringify({ QmA: { score: 1 } }, null, 2)), /must start with a header line/],
     ["a line that is not JSON", () => raw(`${logText({ QmA: { score: 1 } })}{ not json\n`), /not JSON/],
     ["a line that is not an entry", () => raw(`${logText({})}["QmA", 5]\n`), /per line/]
   ])("logs %s at the first read, path and error included", (_, make, cause) => {
@@ -258,12 +259,12 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     expect(latest.lines()).toHaveLength(1);
 
     // A different failure is
-    writeFileSync(path, "[]\n");
+    writeFileSync(path, `${logText({}, "b")}{ broken\n`);
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(latest.lines()).toHaveLength(2));
-    expect(latest.lines()[1]?.msg).toMatch(/must start with a header line/);
+    expect(latest.lines()[1]?.msg).toMatch(/not JSON/);
 
-    writeFileSync(path, logText({ QmPost: { flairedAt: NOW - 60 } }, "b"));
+    writeFileSync(path, logText({ QmPost: { flairedAt: NOW - 60 } }, "c"));
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(latest.lines()).toHaveLength(3));
     expect(latest.lines()[2]).toEqual({ level: "log", msg: "sortDataPath refresh succeeded again" });
@@ -283,7 +284,7 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     await vi.waitFor(() => expect(lines()).toHaveLength(2));
     expect(lines()[1]).toMatchObject({ level: "error", msg: expect.stringMatching(/^sortDataPath refresh failed, the flaired and best orders fall back to timestamps and votes:/) });
 
-    writeFileSync(path, logText({ QmPost: { flairedAt: NOW - 60 } }, "b"));
+    writeFileSync(path, logText({ QmPost: { flairedAt: NOW - 60 } }, "c"));
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(lines()).toHaveLength(3));
     expect(lines()[2]).toEqual({ level: "log", msg: "sortDataPath refresh read the file, its data is in use now" });
@@ -424,6 +425,34 @@ describe("data file refresh", () => {
     await vi.waitFor(() => expect(cache.map.size).toBe(10_001));
     expect([...cache.map.keys()].every((key) => key === "QmLast" || key in data)).toBe(true);
     expect(logged()).toEqual([]);
+  });
+
+  it("applies nothing of an append that holds a broken line, and all of it once the file is whole again", async () => {
+    const path = dataFile({ QmA: { score: 1 }, QmB: { score: 2 } });
+    const { data, logged } = open(path);
+    const before = new Map(data.map);
+    const good = logText({ QmA: { score: 1 }, QmB: { score: 2 } }) + lines({ QmA: { score: 10 }, QmB: null });
+    // The broken line lies past the first read, which applied on its own would have gone through
+    const more = lines(big(5000));
+    writeFileSync(path, `${good}${more}{ broken\n`);
+    await tick();
+    await vi.waitFor(() => expect(logged()).toHaveLength(1));
+    expect(data.map).toEqual(before);
+    writeFileSync(path, good + more);
+    await tick();
+    await vi.waitFor(() => expect(data.map.size).toBe(5001));
+    expect(data.map.get("QmA")?.score).toBe(10);
+  });
+
+  it("notices a file renamed into place with the size and time of the one before", async () => {
+    const path = dataFile({ QmA: { score: 1 } });
+    utimesSync(path, NOW, NOW);
+    const { score } = open(path);
+    writeFileSync(`${path}.tmp`, logText({ QmA: { score: 2 } }, "b"));
+    utimesSync(`${path}.tmp`, NOW, NOW);
+    renameSync(`${path}.tmp`, path);
+    await tick();
+    await vi.waitFor(() => expect(score("QmA")).toBe(2));
   });
 
   it("reads a broken file once, and an unreadable one again even if it comes back unchanged", async () => {
