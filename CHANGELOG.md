@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/pkcprotocol/flair-page-sort/compare/v0.1.0...v0.2.0) (2026-12-18)
+
+### ⚠ BREAKING CHANGES
+
+* sortDataPath names a file of one JSON value per line, see the README. The JSON
+object keyed by CID is no longer read.
+
+### Features
+
+* read the data file as an append-only log ([#11](https://github.com/pkcprotocol/flair-page-sort/issues/11)) ([4fc30c5](https://github.com/pkcprotocol/flair-page-sort/commit/4fc30c594c19771487ccaab6f1b6abdbc3e6cfbf)), closes [#10](https://github.com/pkcprotocol/flair-page-sort/issues/10)
+
 ## [0.1.0](https://github.com/pkcprotocol/flair-page-sort/compare/v0.0.3...v0.1.0) (2026-11-30)
 
 ### ⚠ BREAKING CHANGES
