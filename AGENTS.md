@@ -33,7 +33,8 @@ Conventions specific to this package:
 - A flair set by a moderator (`commentUpdate.flairs`) replaces the author's (`comment.flairs`), as pkc-js documents.
   A tombstone (a reply the community removed) keeps its flair and still counts for the comments above it.
 - `score` is sync and reads only what the entry carries plus the in-memory map of the optional data file. The file
-  is read when the factory runs and refreshed in the background every 60 s, never inside `score`. No database, no
+  is read when the factory runs and checked in the background every 60 s, never inside `score`. A refresh must cost
+  what changed, not the size of the file: it reads only appended lines, and a full read yields between chunks. No database, no
   network.
 - Log only through the `log` pkc-js passes the factory (required since pkc-js 0.0.165), never a module-level logger
   of this package's own: that `log` is what tags the line with the community, so `pkc.getLogs` can find it.

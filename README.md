@@ -105,16 +105,24 @@ Keep `flairs` public: a UI reads it off `publicOptions` to tell what the page is
 
 Optional. Without it the filter works as described and the orders use what the entry carries: the comment's own timestamp for `flaired` and `new`, native votes alone for `best`. With it, the community's owner can rank by things pkc-js does not know, such as when a flair was set or a score from elsewhere:
 
-```json
-{
-    "QmcidOfOneComment": { "score": 42, "createdUtc": 1793296000, "flairedAt": 1793299600 },
-    "QmcidOfAnother": { "score": null, "createdUtc": 1793200000, "flairedAt": null }
-}
+```jsonl
+{"generation":"2026-12-18T10:00:00.000Z"}
+["QmcidOfOneComment",{"score":42,"createdUtc":1793296000,"flairedAt":1793299600}]
+["QmcidOfAnother",{"score":null,"createdUtc":1793200000,"flairedAt":null}]
+["QmcidOfOneComment",{"score":57,"createdUtc":1793296000,"flairedAt":1793299600}]
+["QmcidOfAnother",null]
 ```
 
-Keyed by the comment's CID. Every field is optional: `score` (a number for `best`), `createdUtc` (unix seconds, used by `new` and as the tie-break), `flairedAt` (unix seconds, when the flair was set, for `flaired` and the `hot` tie-break). The file is read when the entry is loaded and re-read in the background every 60 seconds, never inside `score`; write it atomically (temp file and rename). A missing or broken file leaves the last good content.
+A log, one JSON value per line (`.jsonl`):
 
-A file that cannot be used is logged at `error` through the log pkc-js gives the page sort (`page-sort:<name>`, tagged with the community's `publicKey`, so `pkc.getLogs({ tags: { publicKey } })` returns it): a missing or unreadable file, invalid JSON, or JSON that is not an object keyed by CID. The line holds the error as Node reports it: a file error (`ENOENT`, `EACCES`) names the path, a JSON error does not. The first read logs through the entry being loaded, and every later load of an entry naming a broken file logs it again: that the orders fall back to timestamps and votes when the file has never been read, or that the last good data is in use when it was read before and a re-read is failing. The background re-read logs once when the file breaks, again only if the error changes, and once when it is good again; its lines start with `sortDataPath refresh` and say whether the last good data is kept or, when the file was never read, the orders fall back. Entries naming the same path share one cache, so a re-read reports through the most recently loaded of them.
+- **The first line is the header.** `generation` is any non-empty string that names this version of the file; the line must end within 1024 bytes.
+- **Every other line is one comment**, `["<cid>", entry]`. The last line for a CID wins, and `null` drops the CID. Every field of an entry is optional: `score` (a number for `best`), `createdUtc` (unix seconds, used by `new` and as the tie-break), `flairedAt` (unix seconds, when the flair was set, for `flaired` and the `hot` tie-break).
+- **To change entries, append lines** and leave everything before them as it is, the header included. Only the appended lines are read, so an update costs what changed, not the size of the file.
+- **To start over**, such as to shed lines that later ones replaced, write a whole new file with a new `generation` to a temp file and rename it into place. The file is then read in full. Never change existing lines under the same `generation`: they are not read again.
+
+The file is read in full when the entry is loaded, and checked in the background every 60 seconds, never inside `score`: nothing is read while it is the same file with the same size and modification time. A background read works through the file in pieces, so even a full one does not hold up the community. A last line without its newline is taken as still being written and left for the next check. A missing or broken file leaves the last good content; of an append with a broken line, nothing is applied. Before 0.2.0 the file was a single JSON object keyed by CID; that format is no longer read and is reported as a missing header.
+
+A file that cannot be used is logged at `error` through the log pkc-js gives the page sort (`page-sort:<name>`, tagged with the community's `publicKey`, so `pkc.getLogs({ tags: { publicKey } })` returns it): a missing or unreadable file, a missing header, or a line that is not JSON or not an entry. The line holds the error as Node reports it: a file error (`ENOENT`, `EACCES`) names the path, a JSON error does not. The first read logs through the entry being loaded, and every later load of an entry naming a broken file logs it again: that the orders fall back to timestamps and votes when the file has never been read, or that the last good data is in use when it was read before and a re-read is failing. The background re-read logs once when the file breaks, again only if the error changes, and once when it is good again; its lines start with `sortDataPath refresh` and say whether the last good data is kept or, when the file was never read, the orders fall back. Entries naming the same path share one cache, so a re-read reports through the most recently loaded of them.
 
 ### Validation
 
@@ -166,7 +174,8 @@ community.pageSorts = {
 | `hasFlair`, `flairTexts`, `splitFlairs`, `isPresent` | The matching and the "reply present on the community" test the `hot` order uses |
 | `FLAIRS_OPTION`, `ORDER_OPTION`, `LAYOUT_OPTION`, `SORT_DATA_PATH_OPTION`, `NATIVE_WEIGHT_OPTION` | The option names |
 | `ORDERS`, `LAYOUTS`, `DEFAULT_SORT_NAME`, `DEFAULT_ORDER`, `DEFAULT_LAYOUT` | The lists and defaults |
-| `sortData(path, log)`, `resetSortData()` | The data file cache (tests) |
+| `sortData(path, log)` | The data file's map, read once and shared by every caller naming the same path: `.map` is the current one, read it again on every `score`. For page sorts that rank by the same file |
+| `resetSortData()` | Forgets every cached file (tests) |
 | types | `SortDataEntry`, `FlairCommentLike`, and pkc-js's page sort types re-exported |
 
 ## Development

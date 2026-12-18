@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, promises, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { validatePageSortFileFactory } from "@pkcprotocol/pkc-js/page-sorts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import flairPageSort, {
   flairTexts,
   REFRESH_MS,
   resetSortData,
+  sortData,
   splitFlairs,
   validatePageSortSettings
 } from "../../src/index.js";
@@ -28,10 +29,16 @@ const tempDir = (): string => {
   return mkdtempSync(join(TMP, "flair-sort-data-"));
 };
 
+const lines = (data: Record<string, SortDataEntry | null>): string =>
+  Object.entries(data)
+    .map((line) => `${JSON.stringify(line)}\n`)
+    .join("");
+const logText = (data: Record<string, SortDataEntry | null>, generation = "a"): string => `${JSON.stringify({ generation })}\n${lines(data)}`;
+
 // Each test gets its own file: the package caches one map per path
 const dataFile = (data: Record<string, SortDataEntry>): string => {
-  const file = join(tempDir(), "data.json");
-  writeFileSync(file, JSON.stringify(data));
+  const file = join(tempDir(), "data.jsonl");
+  writeFileSync(file, logText(data));
   return file;
 };
 
@@ -184,11 +191,11 @@ describe("data file failures, reported through the log pkc-js passes", () => {
   const READ_FAILED = /^sortDataPath could not be read, the flaired and best orders fall back to timestamps and votes:/;
   const REFRESH_FAILED = /^sortDataPath refresh failed, keeping the last good data:/;
   const raw = (text: string): string => {
-    const file = join(tempDir(), "data.json");
+    const file = join(tempDir(), "data.jsonl");
     writeFileSync(file, text);
     return file;
   };
-  const missing = (): string => join(tempDir(), "missing.json");
+  const missing = (): string => join(tempDir(), "missing.jsonl");
 
   afterEach(() => void vi.useRealTimers());
 
@@ -201,8 +208,13 @@ describe("data file failures, reported through the log pkc-js passes", () => {
 
   it.each([
     ["a missing file", missing, /ENOENT/],
-    ["broken JSON", () => raw("{ not json"), /SyntaxError|JSON/],
-    ["JSON that is not an object", () => raw("[1, 2]"), /must hold a JSON object/]
+    ["an empty file", () => raw(""), /must start with a header line/],
+    ["a header that is not JSON", () => raw("{ not json\n"), /must start with a header line/],
+    ["a header without a generation", () => raw('["QmA",{}]\n'), /must start with a header line/],
+    ["the JSON object of before 0.2.0", () => raw(JSON.stringify({ QmA: { score: 1 } })), /must start with a header line/],
+    ["that object over several lines", () => raw(JSON.stringify({ QmA: { score: 1 } }, null, 2)), /must start with a header line/],
+    ["a line that is not JSON", () => raw(`${logText({ QmA: { score: 1 } })}{ not json\n`), /not JSON/],
+    ["a line that is not an entry", () => raw(`${logText({})}["QmA", 5]\n`), /per line/]
   ])("logs %s at the first read, path and error included", (_, make, cause) => {
     const path = make();
     const { log, lines } = communityLog();
@@ -235,7 +247,7 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     const flairedAt = () => sort.score({ ...scored("QmPost", { flairs: [MODS] }), options: { [FLAIRS_OPTION]: FLAIRS, ...options }, replies: [] });
     expect(flairedAt()).toBe(NOW - 3600);
 
-    writeFileSync(path, "{ half written");
+    writeFileSync(path, "{ broken\n");
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(latest.lines()).toHaveLength(1));
     expect(latest.lines()[0]).toMatchObject({ level: "error", msg: expect.stringMatching(REFRESH_FAILED) });
@@ -247,12 +259,12 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     expect(latest.lines()).toHaveLength(1);
 
     // A different failure is
-    writeFileSync(path, "[]");
+    writeFileSync(path, `${logText({}, "b")}{ broken\n`);
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(latest.lines()).toHaveLength(2));
-    expect(latest.lines()[1]?.msg).toMatch(/must hold a JSON object/);
+    expect(latest.lines()[1]?.msg).toMatch(/not JSON/);
 
-    writeFileSync(path, JSON.stringify({ QmPost: { flairedAt: NOW - 60 } }));
+    writeFileSync(path, logText({ QmPost: { flairedAt: NOW - 60 } }, "c"));
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(latest.lines()).toHaveLength(3));
     expect(latest.lines()[2]).toEqual({ level: "log", msg: "sortDataPath refresh succeeded again" });
@@ -267,12 +279,12 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     sortOf({ sortDataPath: path }, log);
     expect(lines()).toHaveLength(1);
 
-    writeFileSync(path, "{ half written");
+    writeFileSync(path, "{ broken\n");
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(lines()).toHaveLength(2));
     expect(lines()[1]).toMatchObject({ level: "error", msg: expect.stringMatching(/^sortDataPath refresh failed, the flaired and best orders fall back to timestamps and votes:/) });
 
-    writeFileSync(path, JSON.stringify({ QmPost: { flairedAt: NOW - 60 } }));
+    writeFileSync(path, logText({ QmPost: { flairedAt: NOW - 60 } }, "c"));
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(lines()).toHaveLength(3));
     expect(lines()[2]).toEqual({ level: "log", msg: "sortDataPath refresh read the file, its data is in use now" });
@@ -283,12 +295,187 @@ describe("data file failures, reported through the log pkc-js passes", () => {
     const path = dataFile({ QmPost: { flairedAt: NOW - 3600 } });
     const first = communityLog("firstPublicKey");
     sortOf({ sortDataPath: path }, first.log);
-    writeFileSync(path, "{ half written");
+    writeFileSync(path, "{ broken\n");
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
     await vi.waitFor(() => expect(first.lines()).toHaveLength(1));
 
     const later = communityLog("laterPublicKey");
     sortOf({ sortDataPath: path }, later.log);
     expect(later.lines()).toEqual([{ level: "error", msg: expect.stringMatching(/^sortDataPath refresh is failing, the last good data is in use:/) }]);
+  });
+});
+
+describe("data file refresh", () => {
+  // Only the refresh interval is faked: the file reads and vi.waitFor run on real time
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const tick = () => vi.advanceTimersByTimeAsync(REFRESH_MS);
+  const open = (path: string) => {
+    const { log, lines: logged } = communityLog();
+    const data = sortData(path, log);
+    return { data, logged, score: (cid: string) => data.map.get(cid)?.score };
+  };
+  // A tick that must change nothing: long enough for a read to have finished
+  const settle = async () => {
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  };
+  const big = (n: number): Record<string, SortDataEntry> => Object.fromEntries(Array.from({ length: n }, (_, i) => [`Qm${i}`, { score: i, createdUtc: NOW }]));
+
+  it("does not open a file that has not changed", async () => {
+    const path = dataFile({ QmA: { score: 1 } });
+    const { data } = open(path);
+    const { map } = data;
+    const opened = vi.spyOn(promises, "open");
+    await settle();
+    await settle();
+    expect(opened).not.toHaveBeenCalled();
+    expect(data.map).toBe(map);
+  });
+
+  it("applies appended lines: changed, new and dropped entries, the last line for a CID winning", async () => {
+    const path = dataFile({ QmA: { score: 1 }, QmB: { score: 2 }, QmC: { score: 3 } });
+    const { score, data, logged } = open(path);
+    appendFileSync(path, lines({ QmA: { score: 10 } }) + lines({ QmA: { score: 11 }, QmB: null, QmD: { score: 4 } }));
+    await tick();
+    await vi.waitFor(() => expect(score("QmD")).toBe(4));
+    expect(score("QmA")).toBe(11);
+    expect(data.map.has("QmB")).toBe(false);
+    expect(score("QmC")).toBe(3);
+    expect(logged()).toEqual([]);
+  });
+
+  it("reads only the header and the appended lines of a large file, also when a copy replaced it", async () => {
+    const path = dataFile(big(20_000));
+    const { score } = open(path);
+    const real = promises.open;
+    let bytes = 0;
+    vi.spyOn(promises, "open").mockImplementation(async (...args) => {
+      const file = await real(...args);
+      const read = file.read.bind(file) as (buffer: Buffer, offset: number, length: number, position: number) => Promise<{ bytesRead: number; buffer: Buffer }>;
+      file.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const result = await read(buffer, offset, length, position);
+        bytes += result.bytesRead;
+        return result;
+      }) as typeof file.read;
+      return file;
+    });
+    const change = lines({ Qm7: { score: -7 } });
+    // What rsync does: a new file under the same name, the same bytes and then some
+    writeFileSync(`${path}.tmp`, logText(big(20_000)) + change);
+    renameSync(`${path}.tmp`, path);
+    await tick();
+    await vi.waitFor(() => expect(score("Qm7")).toBe(-7));
+    expect(bytes).toBe(1024 + change.length);
+  });
+
+  it("leaves a line without its newline until it is complete", async () => {
+    const path = dataFile({ QmA: { score: 1 } });
+    const { score, logged } = open(path);
+    const line = lines({ QmA: { score: 2 } });
+    appendFileSync(path, line.slice(0, 9));
+    await settle();
+    expect(score("QmA")).toBe(1);
+    appendFileSync(path, line.slice(9));
+    await tick();
+    await vi.waitFor(() => expect(score("QmA")).toBe(2));
+    expect(logged()).toEqual([]);
+  });
+
+  it("replaces everything when the generation changes, whatever the size", async () => {
+    const path = dataFile({ QmA: { score: 1 }, QmB: { score: 2 } });
+    const { score, data } = open(path);
+    for (const [generation, next] of [["b", { QmB: { score: 20 } }], ["c", big(5000)]] as const) {
+      writeFileSync(path, logText(next, generation));
+      await tick();
+      await vi.waitFor(() => expect(data.map.size).toBe(Object.keys(next).length));
+    }
+    expect(score("QmA")).toBeUndefined();
+    expect(score("Qm4999")).toBe(4999);
+  });
+
+  it("serves the old data whole while a new generation is read, and lets other work run in between", async () => {
+    const path = dataFile({ QmA: { score: 1 } });
+    const { data } = open(path);
+    writeFileSync(path, logText(big(50_000), "b"));
+    const sizes = new Set<number>();
+    let turns = 0;
+    await tick();
+    while (data.map.size === 1) {
+      turns++;
+      await new Promise((resolve) => setImmediate(resolve));
+      sizes.add(data.map.size);
+    }
+    expect([...sizes]).toEqual([1, 50_000]);
+    expect(turns).toBeGreaterThan(10);
+  });
+
+  it("keeps characters that fall across two reads", async () => {
+    const cid = (i: number) => `Qm\u00e9\u{1f600}${i}`;
+    const data = Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [cid(i), { score: i }]));
+    const path = dataFile(data);
+    const { data: cache, logged } = open(path);
+    expect(cache.map.size).toBe(10_000);
+    writeFileSync(path, logText({ ...data, QmLast: { score: 1 } }, "b"));
+    await tick();
+    await vi.waitFor(() => expect(cache.map.size).toBe(10_001));
+    expect([...cache.map.keys()].every((key) => key === "QmLast" || key in data)).toBe(true);
+    expect(logged()).toEqual([]);
+  });
+
+  it("applies nothing of an append that holds a broken line, and all of it once the file is whole again", async () => {
+    const path = dataFile({ QmA: { score: 1 }, QmB: { score: 2 } });
+    const { data, logged } = open(path);
+    const before = new Map(data.map);
+    const good = logText({ QmA: { score: 1 }, QmB: { score: 2 } }) + lines({ QmA: { score: 10 }, QmB: null });
+    // The broken line lies past the first read, which applied on its own would have gone through
+    const more = lines(big(5000));
+    writeFileSync(path, `${good}${more}{ broken\n`);
+    await tick();
+    await vi.waitFor(() => expect(logged()).toHaveLength(1));
+    expect(data.map).toEqual(before);
+    writeFileSync(path, good + more);
+    await tick();
+    await vi.waitFor(() => expect(data.map.size).toBe(5001));
+    expect(data.map.get("QmA")?.score).toBe(10);
+  });
+
+  it("notices a file renamed into place with the size and time of the one before", async () => {
+    const path = dataFile({ QmA: { score: 1 } });
+    utimesSync(path, NOW, NOW);
+    const { score } = open(path);
+    writeFileSync(`${path}.tmp`, logText({ QmA: { score: 2 } }, "b"));
+    utimesSync(`${path}.tmp`, NOW, NOW);
+    renameSync(`${path}.tmp`, path);
+    await tick();
+    await vi.waitFor(() => expect(score("QmA")).toBe(2));
+  });
+
+  it("reads a broken file once, and an unreadable one again even if it comes back unchanged", async () => {
+    const path = dataFile({ QmA: { score: 1 } });
+    const { score, logged } = open(path);
+    appendFileSync(path, "{ broken\n");
+    const opened = vi.spyOn(promises, "open");
+    await tick();
+    await vi.waitFor(() => expect(logged()).toHaveLength(1));
+    await settle();
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(score("QmA")).toBe(1);
+
+    writeFileSync(path, logText({ QmA: { score: 2 } }, "b"));
+    utimesSync(path, NOW, NOW);
+    await tick();
+    await vi.waitFor(() => expect(score("QmA")).toBe(2));
+    renameSync(path, `${path}.away`);
+    await tick();
+    await vi.waitFor(() => expect(logged()).toHaveLength(3));
+    renameSync(`${path}.away`, path);
+    await tick();
+    await vi.waitFor(() => expect(logged()).toHaveLength(4));
+    expect(logged().map(({ level }) => level)).toEqual(["error", "log", "error", "log"]);
   });
 });

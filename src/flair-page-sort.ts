@@ -45,7 +45,7 @@ export const optionInputs: NonNullable<PageSortFile["optionInputs"]> = [
   {
     option: SORT_DATA_PATH_OPTION,
     label: "Data file",
-    description: 'Optional, keep it private: a JSON file { "<cid>": { "score", "createdUtc", "flairedAt" } } the community owner maintains, for the flaired and best orders'
+    description: 'Optional, keep it private: a file the community owner maintains, a header line and one ["<cid>", { "score", "createdUtc", "flairedAt" }] per line, for the flaired and best orders'
   },
   {
     option: NATIVE_WEIGHT_OPTION,
