@@ -1,14 +1,27 @@
-import { readFileSync, promises as fs } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, promises as fs } from "node:fs";
 import type { PageSortLog, SortDataEntry } from "./types.js";
 
-/** The private option naming the JSON data file: `{ "<cid>": { score, createdUtc, flairedAt } }`. */
+/** The private option naming the data file: a header line, then one `["<cid>", { score, createdUtc, flairedAt }]` per line. */
 export const SORT_DATA_PATH_OPTION = "sortDataPath";
 /** How much one native vote counts against one unit of the file's `score`, a number, default 1. */
 export const NATIVE_WEIGHT_OPTION = "nativeWeight";
 
 export const REFRESH_MS = 60_000;
 
+/** Bytes read and parsed at a time. The background refresh awaits each read, so the event loop runs in between. */
+const CHUNK_BYTES = 64 * 1024;
+/** The header line has to end within this many bytes. */
+const MAX_HEADER_BYTES = 1024;
+const NEWLINE = 0x0a;
+
 export type SortDataMap = ReadonlyMap<string, SortDataEntry>;
+
+/** How far a file was read: appended lines continue from `offset` as long as the file is still of this `generation`. */
+interface Position {
+  generation: string;
+  /** Just after the last complete line that was applied. */
+  offset: number;
+}
 
 interface Cache {
   map: SortDataMap;
@@ -21,31 +34,139 @@ interface Cache {
   timer: ReturnType<typeof setInterval> | undefined;
 }
 
-const caches = new Map<string, Cache>();
+interface FileCache extends Cache {
+  map: Map<string, SortDataEntry>;
+  position: Position | undefined;
+  /** The file as last read, its content good or not. Unset after a failed read, so that one is always retried. */
+  seen: { mtimeMs: number; size: number } | undefined;
+  refreshing: boolean;
+}
+
+const caches = new Map<string, FileCache>();
 
 const READ_FAILED = `${SORT_DATA_PATH_OPTION} could not be read, the flaired and best orders fall back to timestamps and votes:`;
 
-const parse = (text: string): SortDataMap => {
-  const data: unknown = JSON.parse(text);
-  if (!data || typeof data !== "object" || Array.isArray(data)) throw new TypeError("the data file must hold a JSON object keyed by comment CID");
-  return new Map(Object.entries(data as Record<string, SortDataEntry>));
+const NO_HEADER = 'the data file must start with a header line { "generation": "<id>" } (a single JSON object keyed by CID is the format before 0.2.0)';
+
+/** The content is wrong, as opposed to the file being unreadable: reading the same bytes again can't help. */
+class SortDataFormatError extends TypeError {
+  override name = "SortDataFormatError";
+}
+
+const parseLine = (line: string): unknown => {
+  try {
+    return JSON.parse(line);
+  } catch (error) {
+    throw new SortDataFormatError(`the data file holds a line that is not JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+};
+
+/** The position after the header, from the first bytes of the file. */
+const parseHeader = (start: Buffer): Position => {
+  const end = start.indexOf(NEWLINE);
+  if (end === -1) throw new SortDataFormatError(NO_HEADER);
+  const header = parseLine(start.toString("utf8", 0, end));
+  const generation = header && typeof header === "object" && "generation" in header ? header.generation : undefined;
+  if (typeof generation !== "string" || !generation) throw new SortDataFormatError(NO_HEADER);
+  return { generation, offset: end + 1 };
+};
+
+const applyLine = (map: Map<string, SortDataEntry>, line: string): void => {
+  if (!line) return;
+  const parsed = parseLine(line);
+  const [cid, entry] = Array.isArray(parsed) ? (parsed as unknown[]) : [];
+  if (typeof cid !== "string" || typeof entry !== "object" || Array.isArray(entry))
+    throw new SortDataFormatError('the data file must hold one ["<cid>", { ... }] (or null for an entry to drop) per line');
+  if (entry === null) map.delete(cid);
+  else map.set(cid, entry as SortDataEntry);
+};
+
+/**
+ * Applies the lines of consecutive chunks to `map`, moving `position` past each complete one. A last line without its
+ * newline is still being written: it is left for the next read.
+ */
+const lineApplier = (map: Map<string, SortDataEntry>, position: Position): ((chunk: Buffer) => void) => {
+  let rest: Buffer = Buffer.alloc(0);
+  return (chunk) => {
+    const bytes = rest.length ? Buffer.concat([rest, chunk]) : chunk;
+    const end = bytes.lastIndexOf(NEWLINE) + 1;
+    for (const line of bytes.toString("utf8", 0, end).split("\n")) applyLine(map, line);
+    position.offset += end;
+    rest = Buffer.from(bytes.subarray(end));
+  };
+};
+
+/** The whole file in one go, for the factory: the first pages must not be built before the data is there. */
+const loadSync = (cache: FileCache, path: string): void => {
+  const fd = openSync(path, "r");
+  try {
+    const { mtimeMs, size } = fstatSync(fd);
+    const read = (from: number, length: number): Buffer => {
+      const buffer = Buffer.allocUnsafe(length);
+      return buffer.subarray(0, readSync(fd, buffer, 0, length, from));
+    };
+    const start = read(0, MAX_HEADER_BYTES);
+    cache.seen = { mtimeMs, size };
+    const map = new Map<string, SortDataEntry>();
+    const position = parseHeader(start);
+    const apply = lineApplier(map, position);
+    for (let at = position.offset; at < size; ) {
+      const chunk = read(at, Math.min(CHUNK_BYTES, size - at));
+      if (!chunk.length) break;
+      apply(chunk);
+      at += chunk.length;
+    }
+    cache.map = map;
+    cache.position = position;
+  } finally {
+    closeSync(fd);
+  }
+};
+
+/**
+ * Reads what changed since the last read: nothing when the file is the same, the appended lines when it grew, all of
+ * it when its generation changed. Returns whether the file was read.
+ */
+const readChanges = async (cache: FileCache, path: string): Promise<boolean> => {
+  const before = await fs.stat(path);
+  if (cache.seen && cache.seen.mtimeMs === before.mtimeMs && cache.seen.size === before.size) return false;
+  const file = await fs.open(path, "r");
+  try {
+    const { mtimeMs, size } = await file.stat();
+    const read = async (from: number, length: number): Promise<Buffer> => {
+      const { buffer, bytesRead } = await file.read(Buffer.allocUnsafe(length), 0, length, from);
+      return buffer.subarray(0, bytesRead);
+    };
+    const start = await read(0, MAX_HEADER_BYTES);
+    cache.seen = { mtimeMs, size };
+    const header = parseHeader(start);
+    const appended = cache.position?.generation === header.generation && size >= cache.position.offset;
+    // Appended lines go into the map in use. A new generation is built aside and swapped in once it is complete
+    const map = appended ? cache.map : new Map<string, SortDataEntry>();
+    const position = appended && cache.position ? cache.position : header;
+    const apply = lineApplier(map, position);
+    for (let at = position.offset; at < size; ) {
+      const chunk = await read(at, Math.min(CHUNK_BYTES, size - at));
+      if (!chunk.length) break;
+      apply(chunk);
+      at += chunk.length;
+    }
+    cache.map = map;
+    cache.position = position;
+    return true;
+  } finally {
+    await file.close();
+  }
 };
 
 const sameError = (a: unknown, b: unknown): boolean =>
   a instanceof Error && b instanceof Error ? a.name === b.name && a.message === b.message : a === b;
 
-const refresh = (cache: Cache, text: string | undefined, error: unknown): void => {
-  // Read before parse sets it, so a success can tell a recovery from a first load
+const report = (cache: FileCache, error: unknown): void => {
+  // Read before it is set, so a success can tell a recovery from a first load
   const wasLoaded = cache.loaded;
-  if (text !== undefined) {
-    try {
-      cache.map = parse(text);
-      cache.loaded = true;
-    } catch (parseError) {
-      error = parseError;
-    }
-  }
   if (error === undefined) {
+    cache.loaded = true;
     if (cache.error !== undefined)
       cache.log(wasLoaded ? `${SORT_DATA_PATH_OPTION} refresh succeeded again` : `${SORT_DATA_PATH_OPTION} refresh read the file, its data is in use now`);
     cache.error = undefined;
@@ -61,10 +182,24 @@ const refresh = (cache: Cache, text: string | undefined, error: unknown): void =
   cache.error = error;
 };
 
+const refresh = async (cache: FileCache, path: string): Promise<void> => {
+  // A read slower than the interval is left to finish
+  if (cache.refreshing) return;
+  cache.refreshing = true;
+  try {
+    if (await readChanges(cache, path)) report(cache, undefined);
+  } catch (error) {
+    if (!(error instanceof SortDataFormatError)) cache.seen = undefined;
+    report(cache, error);
+  } finally {
+    cache.refreshing = false;
+  }
+};
+
 /**
  * The map for one file, shared by every entry that reads it. `score` is sync and gets no database, so the file is
- * read once when the factory runs and refreshed in the background every `REFRESH_MS`; a missing or broken file
- * leaves the last good map (empty to begin with). No path means no data: the filter still works, the orders fall
+ * read once when the factory runs and checked in the background every `REFRESH_MS`, where only the lines appended
+ * since are read; a missing or broken file leaves the last good map (empty to begin with). No path means no data: the filter still works, the orders fall
  * back to timestamps and votes.
  *
  * Failures go to the `log` pkc-js passed the factory, never to a logger of this package's own. The cache is shared,
@@ -80,21 +215,26 @@ export function sortData(path: string | undefined, log: PageSortLog): Cache {
       log.error(cached.loaded ? `${SORT_DATA_PATH_OPTION} refresh is failing, the last good data is in use:` : READ_FAILED, cached.error);
     return cached;
   }
-  const cache: Cache = { map: new Map(), log, loaded: false, error: undefined, timer: undefined };
+  const cache: FileCache = {
+    map: new Map(),
+    log,
+    loaded: false,
+    error: undefined,
+    timer: undefined,
+    position: undefined,
+    seen: undefined,
+    refreshing: false
+  };
   try {
-    cache.map = parse(readFileSync(path, "utf8"));
+    loadSync(cache, path);
     cache.loaded = true;
   } catch (error) {
-    // stays empty until the file appears
+    // stays empty until the file is good
+    if (!(error instanceof SortDataFormatError)) cache.seen = undefined;
     cache.error = error;
     log.error(READ_FAILED, error);
   }
-  cache.timer = setInterval(() => {
-    fs.readFile(path, "utf8").then(
-      (text) => refresh(cache, text, undefined),
-      (error: unknown) => refresh(cache, undefined, error)
-    );
-  }, REFRESH_MS);
+  cache.timer = setInterval(() => void refresh(cache, path), REFRESH_MS);
   cache.timer.unref();
   caches.set(path, cache);
   return cache;
